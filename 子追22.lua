@@ -1730,6 +1730,29 @@ local function sameValue(a, b)
     return true
 end
 
+local nativeOptions = setmetatable({}, { __mode = "k" })
+
+local function finiteNumber(value)
+    if type(value) ~= "number" and type(value) ~= "string" then return nil end
+    local number = tonumber(value)
+    if number == nil or number ~= number or number == math.huge or number == -math.huge then
+        return nil
+    end
+    return number
+end
+
+local function sliderValue(option, value)
+    local number = finiteNumber(value)
+    if number == nil then return nil end
+    return math.clamp(number, option.Min, option.Max)
+end
+
+local function optionalTransparency(value)
+    local number = finiteNumber(value)
+    if number == nil then return nil end
+    return math.clamp(number, 0, 1)
+end
+
 local Container = {}
 Container.__index = Container
 local Option = {}
@@ -1775,7 +1798,10 @@ end
 
 function Option:_receive(value)
     if self.Multi then value = multiToMap(value) end
-    if self.Kind == "Slider" then value = tonumber(value) or self.Value end
+    if self.Kind == "Slider" then
+        value = sliderValue(self, value)
+        if value == nil then return end
+    end
     if not sameValue(self.Value, value) then
         self.Value = value
         for _, listener in ipairs(self._listeners) do listener(value) end
@@ -1784,6 +1810,10 @@ end
 
 function Option:SetValue(value)
     if self.Multi then value = multiToMap(value) end
+    if self.Kind == "Slider" then
+        value = sliderValue(self, value)
+        if value == nil then return self end
+    end
     self:_receive(value)
     local element = self.Native
     if not element then return self end
@@ -1792,7 +1822,7 @@ function Option:SetValue(value)
     elseif self.Kind == "Colorpicker" then
         element:Update(value, self.Transparency)
     elseif self.Kind == "Slider" then
-        element:Set(tonumber(value))
+        element:Set(value)
     elseif element.Set then
         element:Set(value)
     end
@@ -1851,15 +1881,30 @@ function Container:AddToggle(id, config)
 end
 
 function Container:AddSlider(id, config)
-    local default = config.Default or config.Min or 0
+    local minimum = finiteNumber(config.Min) or 0
+    local maximum = finiteNumber(config.Max) or 100
+    if minimum >= maximum then
+        error("WindUI Slider [" .. tostring(id) .. "]: Min must be less than Max", 2)
+    end
+    local default = math.clamp(finiteNumber(config.Default) or minimum, minimum, maximum)
+    local rounding = math.clamp(finiteNumber(config.Rounding) or 0, 0, 6)
     local opt = createOption(self, "Slider", id, default)
-    local rounding = math.clamp(config.Rounding or 0, 0, 6)
-    opt.Native = self.Native:Slider({
-        Title = nativeTitle(config, id) .. (config.Suffix and ("  [" .. tostring(config.Suffix) .. "]") or ""),
-        Value = { Min = config.Min or 0, Max = config.Max or 100, Default = default },
-        Step = 10 ^ (-rounding), Flag = id,
-        Callback = function(value) opt:_receive(value) end,
-    })
+    opt.Min, opt.Max = minimum, maximum
+    local ok, native = xpcall(function()
+        return self.Native:Slider({
+            Title = nativeTitle(config, id) .. (config.Suffix and ("  [" .. tostring(config.Suffix) .. "]") or ""),
+            Value = { Min = minimum, Max = maximum, Default = default },
+            Step = 10 ^ (-rounding), Flag = id,
+            Callback = function(value) opt:_receive(value) end,
+        })
+    end, function(err)
+        return debug.traceback(tostring(err), 2)
+    end)
+    if not ok then
+        error("WindUI Slider [" .. tostring(id) .. "]: " .. tostring(native), 0)
+    end
+    opt.Native = native
+    nativeOptions[native] = opt
     return opt
 end
 
@@ -1890,15 +1935,16 @@ end
 
 function Container:AddColorPicker(id, config)
     local opt = createOption(self, "Colorpicker", id, config.Default or Color3.new(1, 1, 1))
-    opt.Transparency = config.Transparency
+    opt.Transparency = optionalTransparency(config.Transparency)
     opt.Native = self.Native:Colorpicker({
         Title = nativeTitle(config, id), Default = opt.Value,
         Transparency = opt.Transparency, Flag = id,
         Callback = function(color, transparency)
-            opt.Transparency = transparency
+            opt.Transparency = optionalTransparency(transparency)
             opt:_receive(color)
         end,
     })
+    nativeOptions[opt.Native] = opt
     return opt
 end
 
@@ -1966,6 +2012,15 @@ settingsTab:Paragraph({
 local configSection = settingsTab:Section({
     Title = "配置管理", Opened = true, Box = true,
 })
+local function loadConfigSafely(config)
+    local ok, result, failure = xpcall(function()
+        return config:Load()
+    end, function(err)
+        return debug.traceback(tostring(err), 2)
+    end)
+    if not ok then return false, result end
+    return result, failure
+end
 local currentConfigName = "default"
 local configNameInput = configSection:Input({
     Title = "配置名称", Value = currentConfigName,
@@ -2016,7 +2071,7 @@ configSection:Button({ Title = "加载配置", Icon = "folder-open", Callback = 
         return
     end
     local cfg = ConfigManager:CreateConfig(name)
-    local result, failure = cfg:Load()
+    local result, failure = loadConfigSafely(cfg)
     if result == false then
         Library:Notify("加载失败: " .. tostring(failure))
     else
@@ -2054,7 +2109,9 @@ local appearanceSection = settingsTab:Section({
     Title = "主题与界面", Opened = true, Box = true,
 })
 local themeNames = {}
-for name in pairs(WindUI:GetThemes()) do themeNames[#themeNames + 1] = name end
+for name in pairs(WindUI:GetThemes()) do
+    if type(name) == "string" then themeNames[#themeNames + 1] = name end
+end
 table.sort(themeNames)
 appearanceSection:Dropdown({
     Title = "WindUI 主题", Values = themeNames,
@@ -2071,9 +2128,32 @@ appearanceSection:Keybind({
 -- Native config loading does not invoke Colorpicker callbacks after Update().
 -- Restore the same option change notification that Obsidian provided.
 local parser = ConfigManager and ConfigManager.Parser
+if parser and parser.Slider and parser.Slider.Load then
+    local originalSliderLoad = parser.Slider.Load
+    parser.Slider.Load = function(native, saved)
+        local option = nativeOptions[native]
+        if not option or option.Kind ~= "Slider" then
+            return originalSliderLoad(native, saved)
+        end
+        local value = type(saved) == "table" and sliderValue(option, saved.value) or nil
+        if value == nil then
+            warn("WindUI Slider [" .. tostring(option.Id) .. "]: invalid saved value; ignored")
+            return
+        end
+        local data = table.clone(saved)
+        data.value = value
+        return originalSliderLoad(native, data)
+    end
+end
 if parser and parser.Colorpicker and parser.Colorpicker.Load then
     local originalColorLoad = parser.Colorpicker.Load
     parser.Colorpicker.Load = function(native, saved)
+        local option = nativeOptions[native]
+        if option and option.Kind == "Colorpicker" and type(saved) == "table" then
+            local data = table.clone(saved)
+            data.transparency = optionalTransparency(saved.transparency)
+            saved = data
+        end
         originalColorLoad(native, saved)
         if native.Callback then native.Callback(native.Default, native.Transparency) end
     end
@@ -2090,8 +2170,13 @@ for _, name in ipairs(allConfigNames) do
         end)
         if ok and type(saved) == "table" and saved.__autoload == true then
             local config = ConfigManager:CreateConfig(name)
-            config:Load()
-            didAutoload = true
+            local result, failure = loadConfigSafely(config)
+            if result == false then
+                warn("WindUI config [" .. tostring(name) .. "]: " .. tostring(failure))
+                Library:Notify("自动加载失败: " .. tostring(name))
+            else
+                didAutoload = true
+            end
             break
         end
     end
