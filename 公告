@@ -1,6 +1,6 @@
 -- ================= 配置 =================
 local Players = game:GetService("Players")
-local FILE_NAME = "saveV1.9.txt"
+local FILE_NAME = "saveV1.9.1.txt"
 local BALL_COUNT = 14
 
 -- ================= 状态检测 =================
@@ -150,7 +150,7 @@ if not alreadyRead then
     TextLabel.TextYAlignment = Enum.TextYAlignment.Top
     TextLabel.TextTransparency = 1
     TextLabel.ZIndex = 11
-    TextLabel.Text = "公告\n夜脚本V1.9更新！"
+    TextLabel.Text = "公告\n很抱歉最近脚本在加载时可能会报错\n我们将会在下个更新修复这个问题"
     TextLabel.Parent = Frame
 
     -- 按钮
